@@ -1,10 +1,38 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Bot, User, Settings, Trash2, Loader2, Sparkles, AlertCircle } from 'lucide-react';
+import { Send, Bot, User, Settings, Trash2, Loader2, Sparkles, AlertCircle, KeyRound } from 'lucide-react';
 
-// Cấu hình mặc định
-const DEFAULT_API_KEY = "AIzaSyDFScEiIt9Q4H-TWBENXPl4qsyRLk--r0Q"; // Key của bạn được điền sẵn ở đây
-// Cập nhật model sang phiên bản được hỗ trợ mới nhất: gemini-2.5-flash-preview-09-2025
-const API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent";
+// ==================== CẤU HÌNH ====================
+// Key Gemini mặc định (điền sẵn) — người dùng có thể thay bằng key của chính họ trong phần Cài đặt
+const DEFAULT_GEMINI_KEY = "AIzaSyDFScEiIt9Q4H-TWBENXPl4qsyRLk--r0Q";
+// Model đang dùng: gemini-2.5-flash-preview-09-2025
+const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent";
+
+// Groq (endpoint tương thích chuẩn OpenAI)
+const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODELS = [
+  { id: "llama-3.3-70b-versatile", label: "Llama 3.3 70B (mạnh, đa năng)" },
+  { id: "llama-3.1-8b-instant", label: "Llama 3.1 8B (siêu nhanh)" },
+  { id: "custom", label: "Model khác (nhập tay)..." },
+];
+const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+
+// ==================== LƯU CÀI ĐẶT (localStorage) ====================
+const LS = {
+  provider: "chat_provider",
+  geminiKey: "chat_gemini_api_key",
+  groqKey: "chat_groq_api_key",
+  groqModel: "chat_groq_model",
+};
+
+// Đọc cài đặt đã lưu trong trình duyệt, nếu chưa có thì dùng giá trị mặc định
+const loadSetting = (key, fallback) => {
+  try {
+    const v = localStorage.getItem(key);
+    return v !== null ? v : fallback;
+  } catch {
+    return fallback;
+  }
+};
 
 export default function App() {
   const [messages, setMessages] = useState([
@@ -17,10 +45,30 @@ export default function App() {
   ]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [apiKey, setApiKey] = useState(DEFAULT_API_KEY);
   const [showSettings, setShowSettings] = useState(false);
   const messagesEndRef = useRef(null);
   const [error, setError] = useState(null);
+
+  // ---- Cài đặt API do người dùng nhập (Gemini / Groq) ----
+  const [provider, setProvider] = useState(() => loadSetting(LS.provider, 'gemini'));
+  const [geminiApiKey, setGeminiApiKey] = useState(() => loadSetting(LS.geminiKey, DEFAULT_GEMINI_KEY));
+  const [groqApiKey, setGroqApiKey] = useState(() => loadSetting(LS.groqKey, ''));
+  const [groqModel, setGroqModel] = useState(() => loadSetting(LS.groqModel, DEFAULT_GROQ_MODEL));
+
+  // Key đang hiệu lực theo nhà cung cấp được chọn
+  const activeKey = provider === 'groq' ? groqApiKey : geminiApiKey;
+
+  // Tự động lưu cài đặt vào trình duyệt mỗi khi người dùng thay đổi
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS.provider, provider);
+      localStorage.setItem(LS.geminiKey, geminiApiKey);
+      localStorage.setItem(LS.groqKey, groqApiKey);
+      localStorage.setItem(LS.groqModel, groqModel);
+    } catch {
+      /* trình duyệt không cho phép lưu (vd. chế độ riêng tư) */
+    }
+  }, [provider, geminiApiKey, groqApiKey, groqModel]);
 
   // Tự động cuộn xuống tin nhắn mới nhất
   const scrollToBottom = () => {
@@ -31,25 +79,54 @@ export default function App() {
     scrollToBottom();
   }, [messages]);
 
-  // Hàm gọi API Gemini
+  // ==================== GỌI API ====================
+  // Hàm gọi API Gemini hoặc Groq tùy cấu hình người dùng chọn
   const generateResponse = async (chatHistory) => {
+    // Chỉ lấy 10 tin nhắn gần nhất để tiết kiệm token và đảm bảo ngữ cảnh
+    const recentContext = chatHistory.slice(-10);
+
     try {
-      // Chuẩn bị dữ liệu gửi đi theo format của Gemini API
-      const contents = chatHistory.map(msg => ({
+      if (provider === 'groq') {
+        // ---- Groq: format OpenAI-compatible (chat completions) ----
+        const response = await fetch(GROQ_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${groqApiKey}`,
+          },
+          body: JSON.stringify({
+            model: groqModel,
+            messages: recentContext.map(msg => ({
+              role: msg.role === 'user' ? 'user' : 'assistant',
+              content: msg.text,
+            })),
+          }),
+        });
+
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(data.error?.message || 'Có lỗi xảy ra khi kết nối Groq API');
+        }
+
+        const groqText = data.choices?.[0]?.message?.content;
+        if (groqText) return groqText;
+        throw new Error('Không nhận được phản hồi từ AI.');
+      }
+
+      // ---- Google Gemini: format generateContent ----
+      const contents = recentContext.map(msg => ({
         role: msg.role === 'user' ? 'user' : 'model',
         parts: [{ text: msg.text }]
       }));
 
-      // Chỉ lấy 10 tin nhắn gần nhất để tiết kiệm token và đảm bảo ngữ cảnh
-      const recentContext = contents.slice(-10);
-
-      const response = await fetch(`${API_URL}?key=${apiKey}`, {
+      const response = await fetch(`${GEMINI_URL}?key=${geminiApiKey}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          contents: recentContext
+          contents: contents
         })
       });
 
@@ -73,8 +150,20 @@ export default function App() {
   const handleSend = async () => {
     if (!input.trim() || isLoading) return;
 
-    if (!apiKey) {
-      setError("Vui lòng nhập API Key trong phần cài đặt.");
+    // Kiểm tra API Key của nhà cung cấp đang chọn
+    if (!activeKey || !activeKey.trim()) {
+      setError(
+        provider === 'groq'
+          ? "Vui lòng nhập Groq API Key của bạn trong phần cài đặt."
+          : "Vui lòng nhập Gemini API Key của bạn trong phần cài đặt."
+      );
+      setShowSettings(true);
+      return;
+    }
+
+    // Với Groq bắt buộc phải chọn model
+    if (provider === 'groq' && !groqModel.trim()) {
+      setError("Vui lòng chọn model Groq trong phần cài đặt.");
       setShowSettings(true);
       return;
     }
@@ -139,11 +228,11 @@ export default function App() {
   // Component hiển thị tin nhắn
   const MessageItem = ({ msg }) => {
     const isUser = msg.role === 'user';
-    
+
     return (
       <div className={`flex w-full mb-6 ${isUser ? 'justify-end' : 'justify-start'}`}>
         <div className={`flex max-w-[85%] md:max-w-[75%] ${isUser ? 'flex-row-reverse' : 'flex-row'} gap-3`}>
-          
+
           {/* Avatar */}
           <div className={`flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center ${isUser ? 'bg-blue-600' : 'bg-emerald-600'}`}>
             {isUser ? <User size={18} className="text-white" /> : <Bot size={18} className="text-white" />}
@@ -151,11 +240,11 @@ export default function App() {
 
           {/* Bong bóng chat */}
           <div className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
-            <div 
+            <div
               className={`px-4 py-3 rounded-2xl text-sm md:text-base shadow-sm leading-relaxed whitespace-pre-wrap ${
-                isUser 
-                  ? 'bg-blue-600 text-white rounded-br-none' 
-                  : msg.isError 
+                isUser
+                  ? 'bg-blue-600 text-white rounded-br-none'
+                  : msg.isError
                     ? 'bg-red-50 text-red-600 border border-red-200 rounded-bl-none'
                     : 'bg-white text-gray-800 border border-gray-100 rounded-bl-none'
               }`}
@@ -183,54 +272,140 @@ export default function App() {
             <h1 className="font-bold text-gray-800 text-lg">AI Assistant</h1>
             <p className="text-xs text-green-600 flex items-center gap-1">
               <span className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></span>
-              Online • Gemini 2.5 Flash
+              Online • {provider === 'groq' ? `Groq — ${groqModel || 'chưa chọn model'}` : 'Gemini 2.5 Flash'}
             </p>
           </div>
         </div>
-        
+
         <div className="flex gap-2">
-           <button 
+           <button
             onClick={clearChat}
             className="p-2 text-gray-500 hover:bg-gray-100 rounded-full transition-colors"
             title="Xóa lịch sử chat"
           >
             <Trash2 size={20} />
           </button>
-          <button 
+          <button
             onClick={() => setShowSettings(!showSettings)}
             className={`p-2 rounded-full transition-colors ${showSettings ? 'bg-blue-100 text-blue-600' : 'text-gray-500 hover:bg-gray-100'}`}
-            title="Cài đặt API"
+            title="Cài đặt API (Gemini / Groq)"
           >
             <Settings size={20} />
           </button>
         </div>
       </header>
 
-      {/* Khu vực Cài đặt (Ẩn/Hiện) */}
+      {/* Khu vực Cài đặt (Ẩn/Hiện) — người dùng tự nhập API key của họ */}
       {showSettings && (
         <div className="bg-blue-50 border-b border-blue-100 p-4 animate-in slide-in-from-top-2">
           <div className="max-w-3xl mx-auto">
+
+            {/* Tiêu đề */}
+            <div className="flex items-center gap-2 mb-4">
+              <KeyRound size={16} className="text-blue-600" />
+              <h2 className="text-sm font-semibold text-blue-900">
+                Cài đặt API — dùng key của chính bạn
+              </h2>
+            </div>
+
+            {/* Chọn nhà cung cấp đang dùng */}
+            <label className="block text-sm font-medium text-blue-900 mb-2">
+              Nhà cung cấp AI
+            </label>
+            <div className="grid grid-cols-2 gap-2 mb-4">
+              <button
+                onClick={() => setProvider('gemini')}
+                className={`px-4 py-2 rounded-lg text-sm font-medium border transition-all ${
+                  provider === 'gemini'
+                    ? 'bg-blue-600 text-white border-blue-600 shadow-md'
+                    : 'bg-white text-gray-600 border-gray-200 hover:border-blue-400'
+                }`}
+              >
+                Google Gemini
+              </button>
+              <button
+                onClick={() => setProvider('groq')}
+                className={`px-4 py-2 rounded-lg text-sm font-medium border transition-all ${
+                  provider === 'groq'
+                    ? 'bg-orange-600 text-white border-orange-600 shadow-md'
+                    : 'bg-white text-gray-600 border-gray-200 hover:border-orange-400'
+                }`}
+              >
+                Groq
+              </button>
+            </div>
+
+            {/* ---- Gemini API Key ---- */}
             <label className="block text-sm font-medium text-blue-900 mb-2">
               Google Gemini API Key
+              {provider === 'gemini' && (
+                <span className="ml-1 text-[10px] font-normal text-blue-500">(đang dùng)</span>
+              )}
             </label>
-            <div className="flex gap-2">
-              <input 
-                type="password" 
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="Dán API Key của bạn vào đây..."
-                className="flex-1 px-3 py-2 border border-blue-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
-              />
-              <button 
+            <input
+              type="password"
+              value={geminiApiKey}
+              onChange={(e) => setGeminiApiKey(e.target.value)}
+              placeholder="Dán Gemini API Key của bạn vào đây... (AIza...)"
+              className="w-full px-3 py-2 border border-blue-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white mb-4 text-sm"
+            />
+
+            {/* ---- Groq API Key ---- */}
+            <label className="block text-sm font-medium text-orange-900 mb-2">
+              Groq API Key
+              {provider === 'groq' && (
+                <span className="ml-1 text-[10px] font-normal text-orange-500">(đang dùng)</span>
+              )}
+            </label>
+            <input
+              type="password"
+              value={groqApiKey}
+              onChange={(e) => setGroqApiKey(e.target.value)}
+              placeholder="Dán Groq API Key của bạn vào đây... (gsk_...)"
+              className="w-full px-3 py-2 border border-orange-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-500 bg-white text-sm"
+            />
+
+            {/* Model Groq (chỉ hiện khi đang chọn Groq) */}
+            {provider === 'groq' && (
+              <div className="mt-3">
+                <label className="block text-sm font-medium text-orange-900 mb-2">
+                  Model Groq
+                </label>
+                <select
+                  value={GROQ_MODELS.some(m => m.id === groqModel) ? groqModel : 'custom'}
+                  onChange={(e) => setGroqModel(e.target.value === 'custom' ? '' : e.target.value)}
+                  className="w-full px-3 py-2 border border-orange-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-500 bg-white text-sm"
+                >
+                  {GROQ_MODELS.map(m => (
+                    <option key={m.id} value={m.id}>{m.label}</option>
+                  ))}
+                </select>
+                {!GROQ_MODELS.some(m => m.id === groqModel) && (
+                  <input
+                    type="text"
+                    value={groqModel}
+                    onChange={(e) => setGroqModel(e.target.value)}
+                    placeholder="Nhập tên model Groq, ví dụ: llama-3.3-70b-versatile"
+                    className="w-full mt-2 px-3 py-2 border border-orange-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-500 bg-white text-sm"
+                  />
+                )}
+              </div>
+            )}
+
+            <p className="text-xs text-blue-600 mt-3 leading-relaxed">
+              * Key được lưu tự động trong trình duyệt của bạn (localStorage) và chỉ gửi trực tiếp tới Google / Groq.<br/>
+              * Lấy key miễn phí: Gemini tại <b>aistudio.google.com</b> — Groq tại <b>console.groq.com</b>.
+            </p>
+
+            <div className="flex justify-end mt-3">
+              <button
                 onClick={() => setShowSettings(false)}
                 className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors text-sm font-medium"
               >
                 Đóng
               </button>
             </div>
-            <p className="text-xs text-blue-600 mt-2">
-              * Key của bạn được lưu trong bộ nhớ tạm thời của trình duyệt.
-            </p>
+
           </div>
         </div>
       )}
@@ -241,7 +416,7 @@ export default function App() {
           {messages.map((msg) => (
             <MessageItem key={msg.id} msg={msg} />
           ))}
-          
+
           {isLoading && (
             <div className="flex w-full mb-6 justify-start animate-in fade-in duration-300">
               <div className="flex max-w-[75%] flex-row gap-3">
@@ -255,7 +430,7 @@ export default function App() {
               </div>
             </div>
           )}
-          
+
           {error && !isLoading && (
              <div className="flex justify-center mb-4">
                 <div className="bg-red-100 text-red-700 px-4 py-2 rounded-lg text-sm flex items-center gap-2">
@@ -264,7 +439,7 @@ export default function App() {
                 </div>
              </div>
           )}
-          
+
           <div ref={messagesEndRef} />
         </div>
       </main>
@@ -286,7 +461,7 @@ export default function App() {
             disabled={!input.trim() || isLoading}
             className={`absolute right-2 bottom-2 p-2 rounded-xl transition-all duration-200 ${
               input.trim() && !isLoading
-                ? 'bg-blue-600 text-white hover:bg-blue-700 shadow-md transform hover:scale-105' 
+                ? 'bg-blue-600 text-white hover:bg-blue-700 shadow-md transform hover:scale-105'
                 : 'bg-gray-200 text-gray-400 cursor-not-allowed'
             }`}
           >
@@ -294,7 +469,9 @@ export default function App() {
           </button>
         </div>
         <div className="text-center mt-2">
-            <p className="text-[10px] text-gray-400">Được hỗ trợ bởi Google Gemini AI</p>
+            <p className="text-[10px] text-gray-400">
+              Được hỗ trợ bởi {provider === 'groq' ? 'Groq' : 'Google Gemini AI'}
+            </p>
         </div>
       </footer>
     </div>
